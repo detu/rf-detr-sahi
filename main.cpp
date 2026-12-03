@@ -1,84 +1,129 @@
+// RF-DETR (LibreYOLO) + SAHI (Slicing Aided Hyper Inference) with MNN
+// (CUDA, Vulkan or CPU).
+//
+// The image is cut into overlapping slices at the model's input size (and,
+// with --full, the whole image is added as one more region). Every region is
+// resized to the model input with RF-DETR's preprocessing (direct bilinear
+// resize, no letterbox; RGB; ImageNet mean/std) and run through RF-DETR. Its
+// set prediction needs no NMS: each region keeps the top --max-det
+// query x class scores above --conf, as LibreYOLO does (COCO checkpoints'
+// 91 category ids mapped to the 80 classes). Detections are mapped back to
+// the image, and duplicates and fragments across slice borders are merged as
+// in the SAHI library (greedy NMM with IOS).
+//
+// The model is given as .onnx (converted once to .mnn with MNN's converter,
+// next to the .onnx) or directly as .mnn (e.g. LibreYOLO's own MNN export,
+// whose <model>.mnn.json metadata is read).
+
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <opencv2/opencv.hpp>
-#include <opencv2/dnn.hpp>
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
-#include "rfdetr.h"  // C API from mudler/rf-detr.cpp (rf-detr.cpp/include/rfdetr.h)
-
-struct Detection {
-    cv::Rect2f box;  // Global (x, y, width, height)
-    float confidence;
-    int class_id;
-    std::string class_name;
-};
-
-struct SliceWindow {
-    int x;
-    int y;
-    int width;
-    int height;
-};
+#include "detector.hpp"
+#include "region_detector.hpp"
+#include "onnx_meta.hpp"
 
 namespace fs = std::filesystem;
 
 struct Options {
-    std::string model_path;
+    std::string model;                // .onnx or .mnn
     std::vector<std::string> inputs;  // image files and/or directories
     std::string output;               // -o: output file (single image) or directory
     std::string csv_path;             // --csv: optional detections CSV
     std::string names_path;           // --names: class names, one per line (line 1 = class 0)
+    std::string backend = "auto";     // auto or one of available_backends()
+    std::string precision = "normal"; // normal, high, low
+    std::string coco91 = "auto";      // map COCO category ids (91-wide head) to 80 classes: auto, on, off
+    std::string in_name, boxes_name, logits_name;
     bool recursive = false;
-    int workers = 0;                  // parallel tile workers (0 = auto)
-    int threads_per_worker = 0;       // ggml threads per worker (0 = auto)
+    bool full = false;                // also run on the whole image
+    bool fp16 = false;                // convert with fp16 weights
+    bool reconvert = false;           // convert again even if the .mnn is up to date
+    int size = 0;                     // model input size (0 = the model's own)
+    int slice = 0;                    // slice size (0 = model input size)
+    int batch = 8;                    // regions per run
+    int threads = 0;                  // CPU threads (0 = all cores)
     float overlap = 0.20f;
     float conf = 0.45f;
-    float nms_iou = 0.50f;
+    int max_det = 300;                // detections kept per region (top-K, LibreYOLO default)
+    std::string merge = "nmm";        // final cross-slice merge: nmm (greedy merging), nms or none
+    std::string match = "ios";        // overlap metric for the final merge: ios or iou
+    float match_thresh = 0.5f;
 };
 
-static int hardware_threads() {
-#ifdef _OPENMP
-    return std::max(1, omp_get_num_procs());
-#else
-    return std::max(1u, std::thread::hardware_concurrency());
-#endif
+// ---------------------------------------------------------------------------
+// Command line
+// ---------------------------------------------------------------------------
+
+static std::string join(const std::vector<std::string>& v, const char* sep) {
+    std::string s;
+    for (const auto& x : v) s += (s.empty() ? "" : sep) + x;
+    return s;
 }
 
 static void print_usage(const char* prog) {
     std::cerr
-        << "Usage: " << prog << " <model.gguf> <image|dir> [<image|dir> ...] [options]\n"
+        << "Usage: " << prog << " <model.onnx|model.mnn> <image|dir> [<image|dir> ...] [options]\n"
         << "\n"
-        << "Loads the model once and runs SAHI on every image given. Directories are\n"
-        << "scanned for .jpg/.jpeg/.png/.bmp/.tif/.tiff/.webp files (sorted by name).\n"
+        << "Loads the RF-DETR model once and runs SAHI on every image given. An .onnx model is\n"
+        << "converted to .mnn (next to it) on first use. Directories are scanned for\n"
+        << ".jpg/.jpeg/.png/.bmp/.tif/.tiff/.webp files (sorted by name). .png images\n"
+        << "are converted to JPEG before detection.\n"
         << "\n"
-        << "  -o, --output <path>    single image: output file (default: sahi_output.jpg)\n"
-        << "                         several images: output directory (default: sahi_output/)\n"
-        << "                         files are written as <name>_sahi.<ext>\n"
+        << "  -o, --output <path>    single image: output file (default: output.jpg)\n"
+        << "                         several images: output directory (default: output/)\n"
+        << "                         files are written as <name>_det.<ext> (.jpg for .png inputs)\n"
         << "      --csv <path>       also write all detections to a CSV file\n"
         << "  -n, --names <file>     class names, one per line: line 1 = class 0, line 2 = class 1, ...\n"
-        << "                         (default: the names stored in the model)\n"
+        << "                         (default: names in the model's metadata, if present)\n"
         << "  -r, --recursive        scan directories recursively\n"
-        << "  -w, --workers <n>      tiles processed in parallel, one RF-DETR context each (default: 2)\n"
-        << "  -t, --threads <n>      ggml CPU threads per worker (default: cores / workers)\n"
-        << "      --overlap <r>      tile overlap ratio (default: 0.20)\n"
+        << "\n"
+        << "  -d, --backend <b>      " << join(available_backends(), ", ") << " or auto (default: auto =\n"
+        << "                         the first available of those, in that order)\n"
+        << "      --precision <p>    normal, high or low (fp16 where supported) (default: normal)\n"
+        << "  -b, --batch <n>        regions per inference run (default: 8; 1 for fixed-batch models)\n"
+        << "  -t, --threads <n>      CPU backend threads and preprocessing (default: all cores)\n"
+        << "      --fp16             convert the .onnx with fp16 weights (smaller, faster on GPU)\n"
+        << "      --reconvert        convert the .onnx again even if the .mnn is up to date\n"
+        << "\n"
+        << "  -s, --size <n>         model input size (default: the model's own, e.g. 384 n, 512 s, 576 m)\n"
+        << "      --slice <n>        slice size (default: model input size)\n"
+        << "      --overlap <r>      slice overlap ratio (default: 0.20)\n"
+        << "      --full             also detect on the whole image (finds large objects)\n"
         << "      --conf <c>         confidence threshold (default: 0.45)\n"
-        << "      --iou <i>          NMS IoU threshold (default: 0.50)\n";
+        << "      --max-det <n>      detections kept per region: top-K over all query x class scores\n"
+        << "                         (default: 300; RF-DETR needs no NMS)\n"
+        << "      --merge <m>        merging across slices: nmm = merge overlapping boxes into one (default),\n"
+        << "                         nms = keep only the best box, none = no merging (every slice's boxes\n"
+        << "                         as they are; duplicates along slice borders unless --overlap 0)\n"
+        << "      --match <m>        overlap metric for the merge: ios = intersection over the smaller box\n"
+        << "                         (default; joins objects cut by a slice edge), iou = intersection over union\n"
+        << "      --match-thresh <t> overlap above which boxes are merged (default: 0.5)\n"
+        << "\n"
+        << "      --coco91 <m>       map COCO category ids of a 91-wide head (RF-DETR COCO checkpoints) to\n"
+        << "                         the 80 COCO classes: on, off or auto (default: auto = on when the head\n"
+        << "                         has 91 classes and the metadata says 80, or there is no metadata)\n"
+        << "      --in <name>        input name (default: the model's only input)\n"
+        << "      --out-boxes <name> boxes output (default: dets, else the output ending in 4 values)\n"
+        << "      --out-logits <name> class logits output (default: labels, else the other output)\n";
 }
 
 static bool parse_args(int argc, char** argv, Options& opt) {
@@ -98,16 +143,57 @@ static bool parse_args(int argc, char** argv, Options& opt) {
         else if (a == "--csv")                    { if (!(v = next("--csv")))     return false; opt.csv_path = v; }
         else if (a == "-n" || a == "--names")     { if (!(v = next("--names")))   return false; opt.names_path = v; }
         else if (a == "-r" || a == "--recursive") { opt.recursive = true; }
-        else if (a == "-w" || a == "--workers")   { if (!(v = next("--workers"))) return false; opt.workers = std::atoi(v); }
-        else if (a == "-t" || a == "--threads")   { if (!(v = next("--threads"))) return false; opt.threads_per_worker = std::atoi(v); }
+        else if (a == "-d" || a == "--backend")   { if (!(v = next("--backend"))) return false; opt.backend = v; }
+        else if (a == "--precision")              { if (!(v = next("--precision"))) return false; opt.precision = v; }
+        else if (a == "-b" || a == "--batch")     { if (!(v = next("--batch")))   return false; opt.batch = std::atoi(v); }
+        else if (a == "-t" || a == "--threads")   { if (!(v = next("--threads"))) return false; opt.threads = std::atoi(v); }
+        else if (a == "--fp16")                   { opt.fp16 = true; }
+        else if (a == "--reconvert")              { opt.reconvert = true; }
+        else if (a == "-s" || a == "--size")      { if (!(v = next("--size")))    return false; opt.size = std::atoi(v); }
+        else if (a == "--slice")                  { if (!(v = next("--slice")))   return false; opt.slice = std::atoi(v); }
         else if (a == "--overlap")                { if (!(v = next("--overlap"))) return false; opt.overlap = std::strtof(v, nullptr); }
+        else if (a == "--full")                   { opt.full = true; }
         else if (a == "--conf")                   { if (!(v = next("--conf")))    return false; opt.conf = std::strtof(v, nullptr); }
-        else if (a == "--iou")                    { if (!(v = next("--iou")))     return false; opt.nms_iou = std::strtof(v, nullptr); }
+        else if (a == "--max-det")                { if (!(v = next("--max-det"))) return false; opt.max_det = std::atoi(v); }
+        else if (a == "--merge")                  { if (!(v = next("--merge")))   return false; opt.merge = v; }
+        else if (a == "--match")                  { if (!(v = next("--match")))   return false; opt.match = v; }
+        else if (a == "--match-thresh")           { if (!(v = next("--match-thresh"))) return false; opt.match_thresh = std::strtof(v, nullptr); }
+        else if (a == "--coco91")                 { if (!(v = next("--coco91")))  return false; opt.coco91 = v; }
+        else if (a == "--in")                     { if (!(v = next("--in")))      return false; opt.in_name = v; }
+        else if (a == "--out-boxes")              { if (!(v = next("--out-boxes"))) return false; opt.boxes_name = v; }
+        else if (a == "--out-logits")             { if (!(v = next("--out-logits"))) return false; opt.logits_name = v; }
         else if (!a.empty() && a[0] == '-')       { std::cerr << "Unknown option: " << a << "\n"; return false; }
         else positional.push_back(a);
     }
-    if (positional.size() < 2) return false;
-    opt.model_path = positional[0];
+    auto one_of = [](const std::string& v, std::initializer_list<const char*> allowed, const char* opt_name) {
+        for (const char* a : allowed) if (v == a) return true;
+        std::cerr << opt_name << ": unexpected value '" << v << "'\n";
+        return false;
+    };
+    std::vector<const char*> backends = {"auto"};
+    static std::vector<std::string> avail = available_backends();
+    for (const auto& b : avail) backends.push_back(b.c_str());
+    bool backend_ok = false;
+    for (const char* b : backends) backend_ok |= opt.backend == b;
+    if (!backend_ok) {
+        std::cerr << "--backend: '" << opt.backend << "' is not available in this build (available: auto, "
+                  << join(avail, ", ") << ")\n";
+        return false;
+    }
+    if (!one_of(opt.precision, {"normal", "high", "low"}, "--precision") ||
+        !one_of(opt.coco91, {"auto", "on", "off"}, "--coco91") ||
+        !one_of(opt.merge, {"nmm", "nms", "none"}, "--merge") || !one_of(opt.match, {"ios", "iou"}, "--match"))
+        return false;
+    if (opt.batch < 1) { std::cerr << "--batch must be at least 1\n"; return false; }
+    if (opt.max_det < 1) { std::cerr << "--max-det must be at least 1\n"; return false; }
+    if (opt.size != 0 && opt.size < 14) { std::cerr << "--size must be at least 14\n"; return false; }
+    if (opt.slice < 0) { std::cerr << "--slice must be positive\n"; return false; }
+    if (opt.overlap < 0.0f || opt.overlap >= 1.0f) { std::cerr << "--overlap must be in [0, 1)\n"; return false; }
+    if (positional.size() < 2) {
+        if (!positional.empty()) std::cerr << "Expected the model and at least one image or directory\n";
+        return false;
+    }
+    opt.model = positional[0];
     opt.inputs.assign(positional.begin() + 1, positional.end());
     return true;
 }
@@ -118,6 +204,33 @@ static bool is_image_file(const fs::path& p) {
     static const char* exts[] = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"};
     for (const char* e : exts) if (ext == e) return true;
     return false;
+}
+
+static bool is_png_file(const fs::path& p) {
+    std::string ext = p.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return ext == ".png";
+}
+
+// Extension of the output for an input image: .png inputs are written as .jpg.
+static std::string output_extension(const fs::path& in) {
+    return is_png_file(in) ? ".jpg" : in.extension().string();
+}
+
+// Re-encode an image as JPEG in memory, so a .png input is detected exactly as
+// the same picture saved as .jpg would be. Returns the input on failure.
+static cv::Mat to_jpeg(const cv::Mat& bgr, int quality = 95) {
+    std::vector<uchar> buf;
+    if (!cv::imencode(".jpg", bgr, buf, {cv::IMWRITE_JPEG_QUALITY, quality})) return bgr;
+    cv::Mat jpg = cv::imdecode(buf, cv::IMREAD_COLOR);
+    return jpg.empty() ? bgr : jpg;
+}
+
+// Load an image as 3-channel BGR; .png inputs are converted to JPEG first.
+static cv::Mat load_image(const fs::path& p) {
+    cv::Mat img = cv::imread(p.string(), cv::IMREAD_COLOR);  // drops any alpha channel
+    if (!img.empty() && is_png_file(p)) img = to_jpeg(img);
+    return img;
 }
 
 // Expand the command-line inputs into a list of image files.
@@ -150,8 +263,7 @@ static std::vector<fs::path> collect_images(const std::vector<std::string>& inpu
 
 // Read class names: line N (1-based) is the name of class N-1. Surrounding
 // whitespace and Windows line endings are stripped. Empty lines are kept, so
-// line numbers stay aligned with class ids; an empty name falls back to the
-// model's name for that class. A UTF-8 byte-order mark at the start is ignored.
+// line numbers stay aligned with class ids. A UTF-8 byte-order mark is ignored.
 static bool load_class_names(const std::string& path, std::vector<std::string>& names) {
     std::ifstream f(path);
     if (!f) return false;
@@ -165,9 +277,13 @@ static bool load_class_names(const std::string& path, std::vector<std::string>& 
         const auto e = line.find_last_not_of(" \t\r\n");
         names.push_back(b == std::string::npos ? std::string() : line.substr(b, e - b + 1));
     }
-    // Drop trailing empty lines (e.g. a final newline at the end of the file)
     while (!names.empty() && names.back().empty()) names.pop_back();
     return true;
+}
+
+static std::string class_label(const std::vector<std::string>& names, int id) {
+    if (id >= 0 && static_cast<size_t>(id) < names.size() && !names[id].empty()) return names[id];
+    return "class " + std::to_string(id);
 }
 
 static std::string csv_escape(const std::string& s) {
@@ -177,9 +293,78 @@ static std::string csv_escape(const std::string& s) {
     return out + "\"";
 }
 
-// 1. Generate overlapping SAHI tile coordinates
-std::vector<SliceWindow> generate_slices(int img_w, int img_h, int slice_w, int slice_h, float overlap_ratio) {
-    std::vector<SliceWindow> slices;
+// ---------------------------------------------------------------------------
+// Model: .onnx -> .mnn conversion
+// ---------------------------------------------------------------------------
+
+static std::string lower_ext(const fs::path& p) {
+    std::string e = p.extension().string();
+    std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return e;
+}
+
+// MNN's converter: built next to this program by CMake (RFDETR_MNNCONVERT),
+// else next to the executable, else on PATH.
+static std::string find_converter(const char* argv0) {
+    std::error_code ec;
+#ifdef RFDETR_MNNCONVERT
+    if (fs::is_regular_file(RFDETR_MNNCONVERT, ec)) return RFDETR_MNNCONVERT;
+#endif
+    const fs::path here = fs::absolute(argv0, ec).parent_path() / "MNNConvert";
+    if (fs::is_regular_file(here, ec)) return here.string();
+    return "MNNConvert";
+}
+
+static std::string shell_quote(const std::string& s) {
+    std::string q = "'";
+    for (char c : s) {
+        if (c == '\'') q += "'\\''";
+        else q += c;
+    }
+    return q + "'";
+}
+
+// Converted model for an .onnx: <stem>.mnn (or <stem>.fp16.mnn) next to it,
+// converted again when missing, older than the .onnx, or with --reconvert.
+static bool ensure_mnn(const fs::path& onnx, const Options& opt, const char* argv0, fs::path& mnn) {
+    mnn = onnx;
+    mnn.replace_extension(opt.fp16 ? ".fp16.mnn" : ".mnn");
+    std::error_code ec;
+    if (!opt.reconvert && fs::is_regular_file(mnn, ec) &&
+        fs::last_write_time(mnn, ec) >= fs::last_write_time(onnx, ec))
+        return true;
+    const std::string conv = find_converter(argv0);
+    const fs::path log = fs::path(mnn.string() + ".convert.log");
+    std::string cmd = shell_quote(conv) + " -f ONNX --modelFile " + shell_quote(onnx.string()) + " --MNNModel " +
+                      shell_quote(mnn.string()) + " --bizCode RFDETR";
+    if (opt.fp16) cmd += " --fp16";
+    cmd += " > " + shell_quote(log.string()) + " 2>&1";
+    std::cout << "Converting " << onnx.string() << " -> " << mnn.string() << (opt.fp16 ? " (fp16 weights)" : "")
+              << " ..." << std::endl;
+    const int rc = std::system(cmd.c_str());
+    if (rc != 0 || !fs::is_regular_file(mnn, ec) || fs::file_size(mnn, ec) == 0) {
+        std::cerr << "Model conversion failed (" << conv << ", exit code " << rc << "). Converter output: "
+                  << log.string() << "\n";
+        std::ifstream lf(log);
+        std::string line, last;
+        int shown = 0;
+        while (std::getline(lf, line)) last += line + "\n", ++shown;
+        if (shown > 0) std::cerr << (last.size() > 2000 ? last.substr(last.size() - 2000) : last);
+        fs::remove(mnn, ec);
+        return false;
+    }
+    fs::remove(log, ec);
+    return true;
+}
+
+
+// ---------------------------------------------------------------------------
+// SAHI
+// ---------------------------------------------------------------------------
+
+// Generate overlapping SAHI slice coordinates
+static std::vector<Region> generate_slices(int img_w, int img_h, int slice_w, int slice_h, float overlap_ratio) {
+    std::vector<Region> slices;
     int step_x = std::max(1, static_cast<int>(slice_w * (1.0f - overlap_ratio)));
     int step_y = std::max(1, static_cast<int>(slice_h * (1.0f - overlap_ratio)));
 
@@ -204,109 +389,94 @@ std::vector<SliceWindow> generate_slices(int img_w, int img_h, int slice_w, int 
     return slices;
 }
 
-// 2. Run RF-DETR on one tile and return detections in full-image coordinates.
-//    Uses only its own context, so it is safe to call concurrently with
-//    different contexts.
-static bool detect_tile(rfdetr_context* ctx,
-                        const rfdetr_detect_params& dparams,
-                        const cv::Mat& rgb_image,
-                        const SliceWindow& slice,
-                        std::vector<Detection>& out) {
-    // .clone() gives a contiguous HWC buffer for the raw byte pointer
-    cv::Mat tile_rgb = rgb_image(cv::Rect(slice.x, slice.y, slice.width, slice.height)).clone();
+// Final cross-tile merge, as in the SAHI library (GREEDYNMM / NMS with an IOS
+// or IOU match metric). Objects cut by a tile edge show up as a full box from
+// one tile plus a fragment from the neighbour; a fragment lies mostly inside
+// the full box, so intersection-over-smaller-area (IOS) catches it where IoU
+// does not. With NMM, matched boxes are merged into their union (two halves
+// of one object become one box) and keep the best score; with NMS they are
+// dropped. Per class, highest score first; classes run in parallel; output
+// order is deterministic.
+static std::vector<Detection> merge_detections(const std::vector<Detection>& dets, const Options& opt) {
+    const bool use_ios = opt.match == "ios";
+    const bool merge_boxes = opt.merge == "nmm";
+    auto overlap = [&](const cv::Rect2f& a, const cv::Rect2f& b) {
+        const float ix = std::min(a.x + a.width, b.x + b.width) - std::max(a.x, b.x);
+        const float iy = std::min(a.y + a.height, b.y + b.height) - std::max(a.y, b.y);
+        if (ix <= 0.0f || iy <= 0.0f) return 0.0f;
+        const float inter = ix * iy, area_a = a.width * a.height, area_b = b.width * b.height;
+        const float denom = use_ios ? std::min(area_a, area_b) : (area_a + area_b - inter);
+        return denom > 0.0f ? inter / denom : 0.0f;
+    };
 
-    rfdetr_status st = RFDETR_OK;
-    rfdetr_image* tile = rfdetr_image_from_rgb_buffer(tile_rgb.data, tile_rgb.cols, tile_rgb.rows, &st);
-    if (!tile) {
-        std::fprintf(stderr, "Failed to wrap tile (%d,%d): %s\n", slice.x, slice.y, rfdetr_status_str(st));
-        return false;
-    }
-
-    rfdetr_detection* dets = nullptr;
-    size_t n = 0;
-    st = rfdetr_detect(ctx, tile, &dparams, &dets, &n);
-    rfdetr_image_free(tile);
-    if (st != RFDETR_OK) {
-        std::fprintf(stderr, "Detection failed on tile (%d,%d): %s\n", slice.x, slice.y, rfdetr_status_str(st));
-        return false;
-    }
-
-    out.reserve(out.size() + n);
-    for (size_t i = 0; i < n; ++i) {
-        const rfdetr_detection& d = dets[i];
-        Detection g;
-        // Boxes are x1,y1,x2,y2 in tile pixels; translate to full-image coordinates
-        g.box = cv::Rect2f(d.x1 + static_cast<float>(slice.x),
-                           d.y1 + static_cast<float>(slice.y),
-                           d.x2 - d.x1,
-                           d.y2 - d.y1);
-        g.confidence = d.score;
-        g.class_id = static_cast<int>(d.class_id);
-        g.class_name = d.class_name ? d.class_name : "";  // copy: pointer is owned by ctx
-        out.push_back(std::move(g));
-    }
-    rfdetr_detections_free(dets, n);
-    return true;
-}
-
-// 3. Class-aware Non-Maximum Suppression (NMS) across merged SAHI tiles.
-//    Each class is independent, so classes are suppressed in parallel.
-std::vector<Detection> apply_class_aware_nms(
-    const std::vector<Detection>& raw_dets,
-    float conf_threshold,
-    float nms_iou_threshold
-) {
-    std::vector<Detection> final_dets;
-    if (raw_dets.empty()) return final_dets;
-
-    // Group detections by class_id so different classes don't suppress each other
-    std::map<int, std::vector<size_t>> class_indices;
-    for (size_t i = 0; i < raw_dets.size(); ++i) {
-        class_indices[raw_dets[i].class_id].push_back(i);
-    }
-
-    // Flatten the map so OpenMP can index it; std::map keeps classes sorted,
-    // which keeps the output order deterministic.
-    std::vector<const std::vector<size_t>*> groups;
-    groups.reserve(class_indices.size());
-    for (const auto& kv : class_indices) groups.push_back(&kv.second);
-
+    std::map<int, std::vector<size_t>> by_class;
+    for (size_t i = 0; i < dets.size(); ++i) by_class[dets[i].class_id].push_back(i);
+    std::vector<std::vector<size_t>> groups;
+    for (auto& kv : by_class) groups.push_back(std::move(kv.second));
     std::vector<std::vector<Detection>> kept(groups.size());
 
-    #pragma omp parallel for schedule(dynamic, 1) if (groups.size() > 1)
+    // Worth threads only when there are many boxes; usually this takes microseconds.
+    #pragma omp parallel for schedule(dynamic, 1) if (groups.size() > 1 && dets.size() > 4000)
     for (int g = 0; g < static_cast<int>(groups.size()); ++g) {
-        const auto& indices = *groups[g];
-        std::vector<cv::Rect> boxes;
-        std::vector<float> scores;
-        boxes.reserve(indices.size());
-        scores.reserve(indices.size());
-
-        for (size_t idx : indices) {
-            const auto& b = raw_dets[idx].box;
-            boxes.emplace_back(static_cast<int>(std::round(b.x)),
-                               static_cast<int>(std::round(b.y)),
-                               static_cast<int>(std::round(b.width)),
-                               static_cast<int>(std::round(b.height)));
-            scores.push_back(raw_dets[idx].confidence);
+        std::vector<size_t> order = groups[g];
+        std::stable_sort(order.begin(), order.end(),
+                         [&](size_t a, size_t b) { return dets[a].confidence > dets[b].confidence; });
+        std::vector<char> used(order.size(), 0);
+        for (size_t i = 0; i < order.size(); ++i) {
+            if (used[i]) continue;
+            Detection keep = dets[order[i]];
+            const cv::Rect2f ref = keep.box;  // match against the original box, as SAHI does
+            float x1 = ref.x, y1 = ref.y, x2 = ref.x + ref.width, y2 = ref.y + ref.height;
+            for (size_t j = i + 1; j < order.size(); ++j) {
+                if (used[j]) continue;
+                const cv::Rect2f& b = dets[order[j]].box;
+                if (overlap(ref, b) <= opt.match_thresh) continue;
+                used[j] = 1;
+                if (merge_boxes) {
+                    x1 = std::min(x1, b.x); y1 = std::min(y1, b.y);
+                    x2 = std::max(x2, b.x + b.width); y2 = std::max(y2, b.y + b.height);
+                }
+            }
+            keep.box = cv::Rect2f(x1, y1, x2 - x1, y2 - y1);
+            kept[g].push_back(keep);
         }
-
-        std::vector<int> keep_indices;
-        cv::dnn::NMSBoxes(boxes, scores, conf_threshold, nms_iou_threshold, keep_indices);
-
-        kept[g].reserve(keep_indices.size());
-        for (int k : keep_indices) kept[g].push_back(raw_dets[indices[k]]);
     }
 
-    for (auto& v : kept) {
-        final_dets.insert(final_dets.end(), std::make_move_iterator(v.begin()), std::make_move_iterator(v.end()));
-    }
-    return final_dets;
+    std::vector<Detection> out;
+    for (auto& v : kept) out.insert(out.end(), v.begin(), v.end());
+    return out;
 }
 
-// 4. Draw boxes with "<class name> <score>" labels on a green background
-static void draw_detections(cv::Mat& bgr_image, const std::vector<Detection>& dets) {
-    const cv::Scalar GREEN(0, 255, 0);  // BGR
-    const cv::Scalar BLACK(0, 0, 0);
+// SAHI regions of one image: overlapping slices, plus the whole image with
+// --full (skipped when one slice already covers everything).
+static std::vector<Region> sahi_regions(int img_w, int img_h, int slice_size, const Options& opt) {
+    std::vector<Region> regions = generate_slices(img_w, img_h, slice_size, slice_size, opt.overlap);
+    if (opt.full && !(regions.size() == 1 && regions[0].width == img_w && regions[0].height == img_h)) {
+        regions.push_back({0, 0, img_w, img_h});
+    }
+    return regions;
+}
+
+// Stable, distinct BGR color per class: hues spaced by the golden ratio, so
+// consecutive class ids land far apart on the color wheel.
+static cv::Scalar class_color(int class_id) {
+    const double hue = std::fmod(std::max(class_id, 0) * 0.618033988749895, 1.0);  // [0, 1)
+    cv::Mat hsv(1, 1, CV_8UC3, cv::Scalar(hue * 180.0, 200, 240));  // OpenCV hue is 0..179
+    cv::Mat bgr;
+    cv::cvtColor(hsv, bgr, cv::COLOR_HSV2BGR);
+    const cv::Vec3b c = bgr.at<cv::Vec3b>(0, 0);
+    return cv::Scalar(c[0], c[1], c[2]);
+}
+
+// Black text on light colors, white text on dark ones
+static cv::Scalar text_color_for(const cv::Scalar& bg) {
+    const double luma = 0.114 * bg[0] + 0.587 * bg[1] + 0.299 * bg[2];  // BGR
+    return luma > 150.0 ? cv::Scalar(0, 0, 0) : cv::Scalar(255, 255, 255);
+}
+
+// Draw boxes with "<class name> <score>" labels, one color per class
+static void draw_detections(cv::Mat& bgr_image, const std::vector<Detection>& dets,
+                            const std::vector<std::string>& names) {
     const int FONT = cv::FONT_HERSHEY_SIMPLEX;
     const double FONT_SCALE = 0.5;
     const int FONT_THICKNESS = 1;
@@ -315,13 +485,12 @@ static void draw_detections(cv::Mat& bgr_image, const std::vector<Detection>& de
     for (const auto& det : dets) {
         cv::Rect box(static_cast<int>(std::round(det.box.x)), static_cast<int>(std::round(det.box.y)),
                      static_cast<int>(std::round(det.box.width)), static_cast<int>(std::round(det.box.height)));
-        cv::rectangle(bgr_image, box, GREEN, 2);
+        const cv::Scalar color = class_color(det.class_id);
+        cv::rectangle(bgr_image, box, color, 2);
 
-        // Label: "<class name> <score>", e.g. "person 0.87"
-        std::string name = det.class_name.empty() ? ("id " + std::to_string(det.class_id)) : det.class_name;
         char score[16];
         std::snprintf(score, sizeof(score), "%.2f", det.confidence);
-        std::string label = name + " " + score;
+        const std::string label = class_label(names, det.class_id) + " " + score;
 
         int baseline = 0;
         cv::Size ts = cv::getTextSize(label, FONT, FONT_SCALE, FONT_THICKNESS, &baseline);
@@ -333,69 +502,15 @@ static void draw_detections(cv::Mat& bgr_image, const std::vector<Detection>& de
         int bg_y = box.y - bg_h;
         if (bg_y < 0) bg_y = std::min(std::max(box.y, 0), std::max(0, bgr_image.rows - bg_h));
 
-        cv::rectangle(bgr_image, cv::Rect(bg_x, bg_y, bg_w, bg_h), GREEN, cv::FILLED);
+        cv::rectangle(bgr_image, cv::Rect(bg_x, bg_y, bg_w, bg_h), color, cv::FILLED);
         cv::putText(bgr_image, label, cv::Point(bg_x + PAD, bg_y + PAD + ts.height),
-                    FONT, FONT_SCALE, BLACK, FONT_THICKNESS, cv::LINE_AA);
+                    FONT, FONT_SCALE, text_color_for(color), FONT_THICKNESS, cv::LINE_AA);
     }
 }
 
-// Run SAHI on one image with the given contexts; returns merged detections.
-// Results go into per-tile slots and are concatenated in tile order, so the
-// output is identical regardless of thread scheduling.
-static std::vector<Detection> run_sahi(const std::vector<rfdetr_context*>& contexts,
-                                       const rfdetr_detect_params& dparams,
-                                       const cv::Mat& rgb_image,
-                                       int slice_size,
-                                       const Options& opt,
-                                       size_t& n_tiles, size_t& n_raw, int& failed_tiles) {
-    auto slices = generate_slices(rgb_image.cols, rgb_image.rows, slice_size, slice_size, opt.overlap);
-    n_tiles = slices.size();
-
-    // No point in more workers than tiles
-    const int workers = std::max(1, std::min<int>(static_cast<int>(contexts.size()), static_cast<int>(slices.size())));
-
-    std::vector<std::vector<Detection>> per_tile(slices.size());
-    int failed = 0;
-    (void)workers;  // only used by the OpenMP pragma
-
-    #pragma omp parallel num_threads(workers) reduction(+ : failed)
-    {
-#ifdef _OPENMP
-        rfdetr_context* ctx = contexts[omp_get_thread_num()];
-#else
-        rfdetr_context* ctx = contexts[0];
-#endif
-        #pragma omp for schedule(dynamic, 1)
-        for (int i = 0; i < static_cast<int>(slices.size()); ++i) {
-            if (!detect_tile(ctx, dparams, rgb_image, slices[i], per_tile[i])) ++failed;
-        }
-    }
-    failed_tiles = failed;
-
-    size_t total = 0;
-    for (const auto& v : per_tile) total += v.size();
-    std::vector<Detection> all;
-    all.reserve(total);
-    for (auto& v : per_tile) {
-        all.insert(all.end(), std::make_move_iterator(v.begin()), std::make_move_iterator(v.end()));
-    }
-    n_raw = all.size();
-
-    // Deduplicate overlapping detections across tile boundaries
-    return apply_class_aware_nms(all, opt.conf, opt.nms_iou);
-}
-
-struct LoadedImage {
-    cv::Mat bgr;
-    cv::Mat rgb;
-};
-
-static LoadedImage load_image(const fs::path& path) {
-    LoadedImage li;
-    li.bgr = cv::imread(path.string(), cv::IMREAD_COLOR);
-    if (!li.bgr.empty()) cv::cvtColor(li.bgr, li.rgb, cv::COLOR_BGR2RGB);  // RF-DETR expects RGB (HWC, 8-bit)
-    return li;
-}
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
 
 int main(int argc, char** argv) {
     Options opt;
@@ -406,6 +521,132 @@ int main(int argc, char** argv) {
 
     using clock = std::chrono::steady_clock;
     const auto t0 = clock::now();
+    const int cores = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    const int threads = opt.threads > 0 ? opt.threads : cores;
+#ifdef _OPENMP
+    omp_set_num_threads(threads);  // preprocessing and decoding
+#endif
+
+    std::vector<std::string> class_names;
+    std::string names_source;
+    if (!opt.names_path.empty()) {
+        if (!load_class_names(opt.names_path, class_names)) {
+            std::cerr << "Cannot read class names file: " << opt.names_path << "\n";
+            return 1;
+        }
+        names_source = opt.names_path;
+    }
+
+    // ---- Model: .onnx (MNN: converted to .mnn on first use) or .mnn ----
+    std::error_code ec;
+    const fs::path model_path(opt.model);
+    if (!fs::is_regular_file(model_path, ec)) {
+        std::cerr << "Model file not found: " << opt.model << "\n";
+        return 1;
+    }
+    fs::path onnx_path, mnn_path;
+    const std::string ext = lower_ext(model_path);
+    if (ext == ".onnx") {
+        onnx_path = model_path;
+        if (!ensure_mnn(onnx_path, opt, argv[0], mnn_path)) return 1;
+    } else if (ext == ".mnn") {
+        mnn_path = model_path;
+        // Metadata: LibreYOLO's MNN sidecar (<model>.mnn.json), else an .onnx of the same name
+        fs::path guess = model_path;
+        std::string stem = guess.stem().string();
+        if (stem.size() > 5 && stem.compare(stem.size() - 5, 5, ".fp16") == 0) stem.resize(stem.size() - 5);
+        guess = model_path.parent_path() / (stem + ".onnx");
+        if (fs::is_regular_file(guess, ec)) onnx_path = guess;
+    } else {
+        std::cerr << "The model must be an .onnx or .mnn file (got " << opt.model << ")\n";
+        return 1;
+    }
+
+    // Model metadata. LibreYOLO writes names, nc, imgsz and model_family into the
+    // ONNX file, and the same into <model>.mnn.json for its own MNN export.
+    std::map<std::string, std::string> metadata;
+    std::string meta_source;
+    OnnxInfo onnx;
+    const fs::path sidecar(mnn_path.string() + ".json");
+    if (ext == ".mnn" && fs::is_regular_file(sidecar, ec)) {
+        std::string err;
+        if (read_json_file(sidecar.string(), metadata, err)) meta_source = sidecar.string();
+        else std::cerr << "Warning: cannot read " << sidecar.string() << ": " << err << "\n";
+    }
+    if (!onnx_path.empty()) {
+        std::string err;
+        if (!read_onnx_info(onnx_path.string(), onnx, err)) {
+            std::cerr << "Warning: cannot read " << onnx_path.string() << ": " << err << "\n";
+        } else if (meta_source.empty() && !onnx.metadata.empty()) {
+            metadata = onnx.metadata;
+            meta_source = onnx_path.string();
+        }
+    }
+    auto meta = [&](const char* key) {
+        auto it = metadata.find(key);
+        return it == metadata.end() ? std::string() : it->second;
+    };
+    const std::string family = meta("model_family");
+    if (!family.empty() && family != "rfdetr") {
+        std::cerr << "Warning: the model's metadata says model_family=" << family
+                  << "; this program expects RF-DETR (rfdetr)\n";
+    }
+    if (names_source.empty()) {
+        std::vector<std::string> n = parse_names_json(meta("names"));
+        if (!n.empty()) {
+            class_names = n;
+            names_source = "model metadata";
+        }
+    }
+    const int meta_nc = std::atoi(meta("nc").c_str());
+
+    EngineConfig cfg;
+    cfg.model_path = mnn_path.string();
+    cfg.backend = opt.backend;
+    cfg.precision = opt.precision;
+    cfg.threads = threads;
+    cfg.batch = opt.batch;
+    // Input size: --size, else the model's own; metadata only if the model's is not fixed
+    cfg.in_w = cfg.in_h = opt.size;
+    const bool onnx_shape = !onnx.input_dims.empty() && onnx.input_dims[0].size() == 4;
+    if (opt.size == 0 && onnx_shape && (onnx.input_dims[0][2].value <= 0 || onnx.input_dims[0][3].value <= 0)) {
+        // imgsz: 576 or [576, 576] (height, width)
+        const std::string im = meta("imgsz");
+        const size_t a = im.find_first_of("0123456789");
+        if (a != std::string::npos) {
+            cfg.in_h = std::atoi(im.c_str() + a);
+            const size_t b = im.find_first_of("0123456789", im.find_first_not_of("0123456789", a));
+            cfg.in_w = b != std::string::npos ? std::atoi(im.c_str() + b) : cfg.in_h;
+        }
+    }
+    // Fixed batch: the ONNX input's batch is a number, or LibreYOLO's MNN export (always fixed)
+    cfg.fixed_batch = (onnx_shape && onnx.input_dims[0][0].value > 0 && meta_source != sidecar.string()) ||
+                      (!meta("mnn_batch").empty() && meta_source == sidecar.string());
+    cfg.in_name = opt.in_name;
+    cfg.boxes_name = opt.boxes_name;
+    cfg.logits_name = opt.logits_name;
+    DetectorInfo info;
+    std::string error;
+    std::unique_ptr<RegionDetector> detector = RegionDetector::create(cfg, info, error);
+    if (!detector) {
+        std::cerr << "Failed to set up " << mnn_path.string() << ": " << error << "\n";
+        return 1;
+    }
+
+    // COCO checkpoints: a 91-wide head indexed by COCO category id -> 80 classes
+    bool coco91 = opt.coco91 == "on";
+    if (opt.coco91 == "auto") {
+        coco91 = info.classes == 91 &&
+                 (meta_nc == 80 || (meta_nc == 0 && class_names.size() != 91));
+    }
+    if (coco91 && info.classes != 91) {
+        std::cerr << "Warning: --coco91 on, but the model has " << info.classes
+                  << " classes (not 91); ids beyond 90 are dropped\n";
+    }
+    if (meta_nc > 0 && !coco91 && info.classes != meta_nc && info.classes != meta_nc + 1) {
+        std::cerr << "Warning: the model's head has " << info.classes << " classes, its metadata says nc="
+                  << meta_nc << "\n";
+    }
 
     std::vector<fs::path> images = collect_images(opt.inputs, opt.recursive);
     if (images.empty()) {
@@ -413,23 +654,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Optional class-name file overrides the names stored in the model.
-    // Read before loading the model so a bad path fails immediately.
-    std::vector<std::string> class_names;
-    if (!opt.names_path.empty() && !load_class_names(opt.names_path, class_names)) {
-        std::cerr << "Cannot read class names file: " << opt.names_path << "\n";
-        return 1;
-    }
-
     // Output naming: one image -> -o is a file; several -> -o is a directory.
     const bool single = images.size() == 1;
     fs::path out_file, out_dir;
     if (single) {
-        out_file = opt.output.empty() ? fs::path("sahi_output.jpg") : fs::path(opt.output);
-        if (fs::is_directory(out_file)) out_file /= images[0].stem().string() + "_sahi" + images[0].extension().string();
+        out_file = opt.output.empty() ? fs::path("output.jpg") : fs::path(opt.output);
+        if (fs::is_directory(out_file)) out_file /= images[0].stem().string() + "_det" + output_extension(images[0]);
     } else {
-        out_dir = opt.output.empty() ? fs::path("sahi_output") : fs::path(opt.output);
-        std::error_code ec;
+        out_dir = opt.output.empty() ? fs::path("output") : fs::path(opt.output);
         fs::create_directories(out_dir, ec);
         if (ec) {
             std::cerr << "Cannot create output directory " << out_dir << ": " << ec.message() << "\n";
@@ -441,163 +673,126 @@ int main(int argc, char** argv) {
     std::map<std::string, int> used_names;
     auto output_for = [&](const fs::path& in) -> fs::path {
         if (single) return out_file;
-        std::string base = in.stem().string() + "_sahi";
-        std::string ext = in.extension().string();
-        int& n = used_names[base + ext];
-        std::string name = (++n == 1) ? base + ext : base + "_" + std::to_string(n) + ext;
+        std::string base = in.stem().string() + "_det";
+        std::string e = output_extension(in);
+        int& n = used_names[base + e];
+        std::string name = (++n == 1) ? base + e : base + "_" + std::to_string(n) + e;
         return out_dir / name;
     };
 
-    // ---- Create the RF-DETR contexts once; they are reused for every image ----
-    // The GPU backend is chosen at build time (SAHI_BACKEND in CMakeLists.txt);
-    // each context uses GPU device 0 and falls back to CPU if none is found.
-    const int hw = hardware_threads();
-    int workers = opt.workers > 0 ? opt.workers : 2;
-    const int threads_per_worker = opt.threads_per_worker > 0 ? opt.threads_per_worker
-                                                              : std::max(1, hw / workers);
-
-    auto make_context = [&](rfdetr_status* st) {
-        rfdetr_params params{};
-        params.model_path = opt.model_path.c_str();
-        params.n_threads = threads_per_worker;
-        return rfdetr_init(&params, st);
-    };
-
-    std::vector<rfdetr_context*> contexts;
-    rfdetr_status status = RFDETR_OK;
-    // Loaded serially so a failure is reported cleanly and model I/O isn't contended.
-    for (int w = 0; w < workers; ++w) {
-        rfdetr_context* c = make_context(&status);
-        if (!c) {
-            if (w == 0) {
-                std::cerr << "Failed to initialize RF-DETR: " << rfdetr_status_str(status) << "\n";
-                return 1;
-            }
-            std::cerr << "Warning: could not create context " << w << " ("
-                      << rfdetr_status_str(status) << "); continuing with " << w << " worker(s)\n";
-            break;
-        }
-        contexts.push_back(c);
-    }
-    workers = static_cast<int>(contexts.size());
-
-#ifdef _OPENMP
-    // ggml's CPU backend parallelizes each graph with its own OpenMP region.
-    // Allow one nested level so each worker's ggml call still gets its threads.
-    omp_set_max_active_levels(2);
-#endif
-
-    // Slice size = the model's native input resolution (384 Nano, 512 Small, 576 Medium)
-    int slice_size = static_cast<int>(rfdetr_context_image_size(contexts[0]));
-    if (slice_size <= 0) slice_size = 576;
-
-    rfdetr_detect_params dparams{};
-    dparams.threshold = opt.conf;
-    dparams.top_k = 300;
-    dparams.class_filter = nullptr;
-    dparams.class_filter_len = 0;
-
+    const int slice_size = opt.slice > 0 ? opt.slice : std::max(info.in_w, info.in_h);
     const double init_ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
-    std::cout << "Model: " << rfdetr_context_variant(contexts[0])
-              << " (input " << slice_size << "x" << slice_size << ") | "
-              << workers << " worker(s) x " << threads_per_worker << " thread(s)"
-#ifndef _OPENMP
-              << " [built without OpenMP: tiles run sequentially]"
-#endif
-              << " | " << images.size() << " image(s) | init " << static_cast<int>(init_ms) << " ms\n";
-
-    if (!opt.names_path.empty()) {
-        std::cout << "Class names: " << class_names.size() << " from " << opt.names_path;
-        const uint32_t model_classes = rfdetr_context_num_classes(contexts[0]);
-        if (model_classes > 0 && class_names.size() != model_classes) {
-            std::cout << " (model has " << model_classes << " classes; ids without a name keep the model's name)";
-        }
-        std::cout << "\n";
-    }
-    size_t unnamed_ids = 0;  // detections whose class id has no line in the names file
+    std::cout << "Model: " << mnn_path.string() << (family.empty() ? "" : " (" + family + ")") << " | "
+              << info.in_name << " -> " << info.boxes_name << " + " << info.logits_name << ", input " << info.in_w
+              << "x" << info.in_h << ", " << info.queries << " queries x " << info.classes << " classes"
+              << (coco91 ? " (COCO ids -> 80 classes)" : "")
+              << (meta_source.empty() ? "" : " | metadata: " + meta_source) << "\n"
+              << "Backend: " << engine_name() << ", " << info.backend << " | batch " << info.batch
+              << (info.batch < opt.batch ? " (the model has a fixed batch size)" : "") << " | precision "
+              << opt.precision << "\n"
+              << "Slices: " << slice_size << "x" << slice_size << ", overlap " << opt.overlap
+              << (opt.full ? " + full image" : "") << " | NMS-free, top " << opt.max_det
+              << " per region, conf > " << opt.conf << " | merge " << opt.merge;
+    if (opt.merge != "none") std::cout << "/" << opt.match << " > " << opt.match_thresh;
+    std::cout << " | " << images.size() << " image(s)";
+    if (!names_source.empty()) std::cout << " | " << class_names.size() << " class names from " << names_source;
+    std::cout << " | init " << static_cast<int>(init_ms) << " ms\n";
 
     std::ofstream csv;
     if (!opt.csv_path.empty()) {
         csv.open(opt.csv_path);
         if (!csv) {
             std::cerr << "Cannot open CSV file: " << opt.csv_path << "\n";
-            for (auto* c : contexts) rfdetr_free(c);
             return 1;
         }
         csv << "image,class_id,class_name,score,x1,y1,x2,y2\n";
     }
 
     // ---- Process images; decode the next one in the background meanwhile ----
-    size_t ok_images = 0, failed_images = 0, total_dets = 0;
+    size_t ok_images = 0, failed_images = 0, total_dets = 0, beyond_names = 0;
     double total_infer_ms = 0.0;
-    std::future<LoadedImage> next = std::async(std::launch::async, load_image, images[0]);
+    auto load = [](const fs::path& p) { return load_image(p); };
+    std::future<cv::Mat> next = std::async(std::launch::async, load, images[0]);
+    std::future<bool> pending_save;
+    size_t unsaved = 0;
 
     for (size_t idx = 0; idx < images.size(); ++idx) {
         const fs::path& path = images[idx];
-        LoadedImage img = next.get();
-        if (idx + 1 < images.size()) next = std::async(std::launch::async, load_image, images[idx + 1]);
+        cv::Mat bgr = next.get();
+        if (idx + 1 < images.size()) next = std::async(std::launch::async, load, images[idx + 1]);
 
         std::cout << "[" << (idx + 1) << "/" << images.size() << "] " << path.string() << ": ";
-        if (img.bgr.empty()) {
+        if (bgr.empty()) {
             std::cout << "failed to load, skipped\n";
             ++failed_images;
             continue;
         }
 
-        size_t n_tiles = 0, n_raw = 0;
-        int failed_tiles = 0;
+        const std::vector<Region> regions = sahi_regions(bgr.cols, bgr.rows, slice_size, opt);
         const auto ti = clock::now();
-        std::vector<Detection> merged = run_sahi(contexts, dparams, img.rgb, slice_size, opt, n_tiles, n_raw, failed_tiles);
+        std::vector<std::vector<Detection>> per_region;
+        const int failed = detector->detect(bgr, regions, opt.conf, opt.max_det, coco91, per_region);
+        std::vector<Detection> all;
+        for (auto& v : per_region) all.insert(all.end(), v.begin(), v.end());
+        // Merge duplicates and fragments across slice borders
+        // (--merge none: keep every slice's detections as they are)
+        std::vector<Detection> merged = opt.merge == "none" ? all : merge_detections(all, opt);
         const double infer_ms = std::chrono::duration<double, std::milli>(clock::now() - ti).count();
 
         if (!class_names.empty()) {
-            for (auto& d : merged) {
-                if (d.class_id >= 0 && static_cast<size_t>(d.class_id) < class_names.size() &&
-                    !class_names[d.class_id].empty()) {
-                    d.class_name = class_names[d.class_id];
-                } else {
-                    ++unnamed_ids;
-                }
+            for (const auto& d : merged) {
+                if (static_cast<size_t>(d.class_id) >= class_names.size()) ++beyond_names;
             }
         }
 
-        draw_detections(img.bgr, merged);
+        // Draw and encode the output in the background while the next image is
+        // processed; the previous save is collected first (one in flight at a time).
+        if (pending_save.valid() && !pending_save.get()) ++unsaved;
         const fs::path out = output_for(path);
-        bool saved = false;
-        try {
-            saved = cv::imwrite(out.string(), img.bgr);
-        } catch (const cv::Exception& e) {
-            std::cerr << "imwrite error: " << e.what() << "\n";
-        }
+        pending_save = std::async(std::launch::async,
+                                  [bgr, merged, out, &class_names]() mutable {
+                                      draw_detections(bgr, merged, class_names);
+                                      try {
+                                          if (cv::imwrite(out.string(), bgr)) return true;
+                                      } catch (const cv::Exception& e) {
+                                          std::cerr << "imwrite error: " << e.what() << "\n";
+                                      }
+                                      std::cerr << "Could not save " << out.string() << "\n";
+                                      return false;
+                                  });
 
         if (csv.is_open()) {
             for (const auto& d : merged) {
-                csv << csv_escape(path.string()) << ',' << d.class_id << ',' << csv_escape(d.class_name) << ','
+                csv << csv_escape(path.string()) << ',' << d.class_id << ','
+                    << csv_escape(class_label(class_names, d.class_id)) << ','
                     << d.confidence << ',' << d.box.x << ',' << d.box.y << ','
                     << (d.box.x + d.box.width) << ',' << (d.box.y + d.box.height) << '\n';
             }
         }
 
-        std::printf("%zu tiles, %zu raw -> %zu dets, %.1f ms%s%s\n",
-                    n_tiles, n_raw, merged.size(), infer_ms,
-                    failed_tiles ? (" | " + std::to_string(failed_tiles) + " tile(s) failed").c_str() : "",
-                    saved ? "" : " | could not save output");
+        std::printf("%zu regions (%s), %zu raw -> %zu dets, %.1f ms%s\n", regions.size(),
+                    detector->last_run_desc().c_str(), all.size(), merged.size(), infer_ms,
+                    failed ? (" | " + std::to_string(failed) + " region(s) failed").c_str() : "");
         std::fflush(stdout);
 
-        if (failed_tiles == static_cast<int>(n_tiles) || !saved) ++failed_images; else ++ok_images;
+        if (failed == static_cast<int>(regions.size())) ++failed_images; else ++ok_images;
         total_dets += merged.size();
         total_infer_ms += infer_ms;
     }
 
-    for (auto* c : contexts) rfdetr_free(c);
+    if (pending_save.valid() && !pending_save.get()) ++unsaved;
+    if (unsaved > 0) {
+        failed_images += unsaved;
+        ok_images -= std::min(ok_images, unsaved);
+    }
 
     const double total_ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
     std::printf("Done: %zu ok, %zu failed, %zu detections | inference %.1f s (%.1f ms/image) | total %.1f s\n",
                 ok_images, failed_images, total_dets, total_infer_ms / 1000.0,
-                images.empty() ? 0.0 : total_infer_ms / images.size(), total_ms / 1000.0);
-    if (unnamed_ids > 0) {
-        std::cout << "Note: " << unnamed_ids << " detection(s) had a class id with no name in "
-                  << opt.names_path << "; the model's name was used for those\n";
+                total_infer_ms / images.size(), total_ms / 1000.0);
+    if (beyond_names > 0) {
+        std::cout << "Note: " << beyond_names << " detection(s) had a class id beyond the "
+                  << class_names.size() << " names in " << names_source << " (labelled \"class <id>\")\n";
     }
     std::cout << "Output: " << (single ? out_file.string() : out_dir.string())
               << (opt.csv_path.empty() ? "" : " | CSV: " + opt.csv_path) << "\n";
